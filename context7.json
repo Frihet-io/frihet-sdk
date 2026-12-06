@@ -1,0 +1,18 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "Frihet TypeScript SDK & CLI",
+  "description": "Official TypeScript SDK (@frihet/sdk) and CLI (frihet) for the Frihet REST API (https://api.frihet.io/v1). Covers typed CRUD, offset/cursor pagination, automatic UUIDv4 Idempotency-Key retries, webhook HMAC-SHA256 verification, and non-interactive --json CLI workflows.",
+  "folders": ["docs"],
+  "excludeFolders": ["src", "dist", "node_modules", "tests", "__tests__", ".github"],
+  "excludeFiles": ["CHANGELOG.md"],
+  "rules": [
+    "Authenticate SDK requests with X-API-Key (new Frihet({ apiKey })) and CLI runs with FRIHET_API_KEY; generate keys at https://app.frihet.io/settings/api (not /settings/security).",
+    "Never route automated agents through interactive 'frihet login'; export FRIHET_API_KEY and pass --json for machine-readable output.",
+    "POST /v1/invoices and POST /v1/quotes default to status: 'draft' with no fiscal number or VeriFactu hash; create drafts, show totals, and stop for human confirmation before send(), markPaid(), or fiscal submissions.",
+    "POST requests auto-generate one UUIDv4 Idempotency-Key and reuse it across retries; pass { idempotencyKey } (<= 64 chars) for custom retries and never reuse a key across different operations.",
+    "HTTP 429 and 5xx (GET and idempotency-protected POST only) retry up to 3 times; Retry-After <= 60s is waited automatically, while longer windows throw RateLimitError with err.retryAfter.",
+    "On HTTP 409 IDEMPOTENCY_REQUEST_IN_PROGRESS (ConflictError), do not retry with a new Idempotency-Key; call retrieve() or list() to reconcile server state before acting.",
+    "Verify webhook payloads using the raw request body with webhookSignatureVerify({ payload, signature, secret }) (sync Node) or Webhooks.verifySignature(rawBody, signature, secret) (async).",
+    "Do not wrap SDK calls in custom retry loops; PATCH and DELETE uncertain outcomes are intentionally not retried because only POST is idempotency-protected."
+  ]
+}

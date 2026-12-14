@@ -1,13 +1,15 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Frihet } from '../index.js';
 import { HttpClient } from '../client.js';
 import {
   FrihetError,
   APIError,
   AuthenticationError,
+  ConflictError,
   NotFoundError,
   ValidationError,
   RateLimitError,
+  TeamSeatLimitError,
   TimeoutError,
 } from '../error.js';
 import { Invoices } from '../resources/invoices.js';
@@ -207,6 +209,231 @@ describe('Error classes', () => {
     it('is NOT an APIError (no HTTP response)', () => {
       const err = new TimeoutError(1000);
       expect(err).not.toBeInstanceOf(APIError);
+    });
+  });
+});
+
+// --- HttpClient error envelope & pagination ---
+
+describe('HttpClient error handling and pagination envelopes', () => {
+  const mockFetch = vi.fn();
+
+  beforeEach(() => {
+    mockFetch.mockReset();
+    vi.stubGlobal('fetch', mockFetch);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function mockJsonResponse(status: number, body: unknown, headers: Record<string, string> = {}) {
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      statusText: `HTTP ${status}`,
+      headers: new Headers(headers),
+      json: () => Promise.resolve(body),
+      arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)),
+    };
+  }
+
+  it('preserves { error, meta.requestId } on 401 AuthenticationError', async () => {
+    const client = new HttpClient({ apiKey: 'fri_test_123', baseUrl: 'https://test.api.frihet.io/v1' });
+    mockFetch.mockResolvedValueOnce(
+      mockJsonResponse(401, { error: 'API key required', meta: { requestId: 'req_auth_1' } }),
+    );
+
+    const err = await client.get('/invoices').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AuthenticationError);
+    expect(err).toMatchObject({
+      status: 401,
+      code: 'authentication_error',
+      message: 'API key required',
+      requestId: 'req_auth_1',
+    });
+  });
+
+  it('prefers X-Request-Id header while keeping body.error message on 401', async () => {
+    const client = new HttpClient({ apiKey: 'fri_test_123', baseUrl: 'https://test.api.frihet.io/v1' });
+    mockFetch.mockResolvedValueOnce(
+      mockJsonResponse(
+        401,
+        { error: 'Invalid or expired API key', meta: { requestId: 'req_body' } },
+        { 'X-Request-Id': 'req_hdr_401' },
+      ),
+    );
+
+    const err = await client.get('/invoices').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AuthenticationError);
+    expect(err).toMatchObject({
+      status: 401,
+      message: 'Invalid or expired API key',
+      requestId: 'req_hdr_401',
+    });
+  });
+
+  it('preserves { error: FORBIDDEN, detail, meta.requestId } on 403 APIError', async () => {
+    const client = new HttpClient({ apiKey: 'fri_test_123', baseUrl: 'https://test.api.frihet.io/v1' });
+    mockFetch.mockResolvedValueOnce(
+      mockJsonResponse(403, {
+        error: 'FORBIDDEN',
+        detail: 'API key requires einvoice:write scope',
+        meta: { requestId: 'req_forb_1' },
+      }),
+    );
+
+    const err = await client.post('/invoices/inv_1/face/submit', {}).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(APIError);
+    expect(err).toMatchObject({
+      status: 403,
+      code: 'FORBIDDEN',
+      message: 'API key requires einvoice:write scope',
+      requestId: 'req_forb_1',
+    });
+  });
+
+  it('preserves { error, meta.requestId } on 404 NotFoundError', async () => {
+    const client = new HttpClient({ apiKey: 'fri_test_123', baseUrl: 'https://test.api.frihet.io/v1' });
+    mockFetch.mockResolvedValueOnce(
+      mockJsonResponse(404, { error: 'Invoice not found', meta: { requestId: 'req_404' } }),
+    );
+
+    const err = await client.get('/invoices/missing').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NotFoundError);
+    expect(err).toMatchObject({
+      status: 404,
+      code: 'not_found',
+      message: 'Invoice not found',
+      requestId: 'req_404',
+    });
+  });
+
+  it('forwards detail, details, status, and requestId on 400 and 422 ValidationError', async () => {
+    const client = new HttpClient({ apiKey: 'fri_test_123', baseUrl: 'https://test.api.frihet.io/v1' });
+    const details = [{ path: ['taxRate'], message: 'Too large' }];
+    mockFetch.mockResolvedValueOnce(
+      mockJsonResponse(400, { error: 'Validation error', details, meta: { requestId: 'req_400' } }),
+    );
+
+    const err400 = await client.post('/invoices', {}).catch((e: unknown) => e);
+    expect(err400).toBeInstanceOf(ValidationError);
+    expect(err400).toMatchObject({
+      status: 400,
+      message: 'Validation error',
+      details,
+      requestId: 'req_400',
+    });
+
+    mockFetch.mockResolvedValueOnce(
+      mockJsonResponse(
+        422,
+        { error: 'TICKETBAI_INVALID', detail: 'Certificate expired' },
+        { 'X-Request-Id': 'req_422' },
+      ),
+    );
+
+    const err422 = await client.post('/invoices/inv_1/ticketbai/submit', {}).catch((e: unknown) => e);
+    expect(err422).toBeInstanceOf(ValidationError);
+    expect(err422).toMatchObject({
+      status: 422,
+      message: 'Certificate expired',
+      requestId: 'req_422',
+    });
+  });
+
+  it('forwards detail and meta.requestId on 409 ConflictError and TeamSeatLimitError', async () => {
+    const client = new HttpClient({ apiKey: 'fri_test_123', baseUrl: 'https://test.api.frihet.io/v1' });
+    mockFetch.mockResolvedValueOnce(
+      mockJsonResponse(409, {
+        error: 'SEAT_LIMIT',
+        detail: 'Team limit reached for starter plan',
+        meta: { requestId: 'req_409_seat' },
+      }),
+    );
+
+    const seatErr = await client.post('/team/invite', {}).catch((e: unknown) => e);
+    expect(seatErr).toBeInstanceOf(TeamSeatLimitError);
+    expect(seatErr).toMatchObject({
+      status: 409,
+      message: 'Team limit reached for starter plan',
+      requestId: 'req_409_seat',
+    });
+
+    mockFetch.mockResolvedValueOnce(
+      mockJsonResponse(409, {
+        error: 'IDEMPOTENCY_CONFLICT',
+        detail: 'Key bound to another payload',
+        meta: { requestId: 'req_409_conflict' },
+      }),
+    );
+
+    const conflictErr = await client.post('/invoices', {}).catch((e: unknown) => e);
+    expect(conflictErr).toBeInstanceOf(ConflictError);
+    expect(conflictErr).toMatchObject({
+      status: 409,
+      message: 'Key bound to another payload',
+      requestId: 'req_409_conflict',
+    });
+  });
+
+  it('preserves nested { error: { message, code } } and detail on default status errors without [object Object]', async () => {
+    const client = new HttpClient({ apiKey: 'fri_test_123', baseUrl: 'https://test.api.frihet.io/v1' });
+    mockFetch.mockResolvedValueOnce(
+      mockJsonResponse(412, {
+        error: { message: 'Precondition failed for fiscal submission', code: 'PRECONDITION_FAILED' },
+        meta: { requestId: 'req_412' },
+      }),
+    );
+
+    const err = await client.post('/fiscal/submit', {}).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(APIError);
+    expect(err).toMatchObject({
+      status: 412,
+      code: 'PRECONDITION_FAILED',
+      message: 'Precondition failed for fiscal submission',
+      requestId: 'req_412',
+    });
+  });
+
+  it('defaults limit and offset when GET /webhooks omits them in the paginated envelope', async () => {
+    const frihet = new Frihet({ apiKey: 'fri_test_123', baseUrl: 'https://test.api.frihet.io/v1' });
+    const webhooks = [
+      { id: 'wh_1', name: 'ERP Sync', url: 'https://hooks.example.com/1', events: ['invoice.created'] },
+      { id: 'wh_2', name: 'Slack', url: 'https://hooks.example.com/2', events: ['invoice.paid'] },
+    ];
+    mockFetch.mockResolvedValueOnce(
+      mockJsonResponse(200, {
+        data: webhooks,
+        total: 2,
+        meta: { requestId: 'req_wh_list', timestamp: '2026-12-14T21:00:00.000Z' },
+      }),
+    );
+
+    const page = await frihet.webhooks.list();
+    expect(page).toEqual({
+      data: webhooks,
+      total: 2,
+      limit: 2,
+      offset: 0,
+    });
+    expect(typeof page.limit).toBe('number');
+    expect(typeof page.offset).toBe('number');
+
+    mockFetch.mockResolvedValueOnce(
+      mockJsonResponse(200, {
+        data: [],
+        total: 0,
+        meta: { requestId: 'req_wh_empty' },
+      }),
+    );
+
+    const emptyPage = await frihet.webhooks.list();
+    expect(emptyPage).toEqual({
+      data: [],
+      total: 0,
+      limit: 0,
+      offset: 0,
     });
   });
 });

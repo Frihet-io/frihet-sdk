@@ -20,15 +20,15 @@ export class APIError extends FrihetError {
 }
 
 export class AuthenticationError extends APIError {
-  constructor(message = 'Invalid or missing API key') {
-    super(401, 'authentication_error', message);
+  constructor(message = 'Invalid or missing API key', requestId?: string) {
+    super(401, 'authentication_error', message, requestId);
     this.name = 'AuthenticationError';
   }
 }
 
 export class NotFoundError extends APIError {
-  constructor(message = 'Resource not found') {
-    super(404, 'not_found', message);
+  constructor(message = 'Resource not found', requestId?: string) {
+    super(404, 'not_found', message, requestId);
     this.name = 'NotFoundError';
   }
 }
@@ -36,8 +36,8 @@ export class NotFoundError extends APIError {
 export class ValidationError extends APIError {
   readonly details?: unknown[];
 
-  constructor(message: string, details?: unknown[]) {
-    super(400, 'validation_error', message);
+  constructor(message: string, details?: unknown[], requestId?: string, status = 400) {
+    super(status, 'validation_error', message, requestId);
     this.name = 'ValidationError';
     this.details = details;
   }
@@ -67,8 +67,8 @@ export class TeamSeatLimitError extends ConflictError {
 export class RateLimitError extends APIError {
   readonly retryAfter?: number;
 
-  constructor(retryAfter?: number) {
-    super(429, 'rate_limit_exceeded', 'Rate limit exceeded. Please retry later.');
+  constructor(retryAfter?: number, requestId?: string) {
+    super(429, 'rate_limit_exceeded', 'Rate limit exceeded. Please retry later.', requestId);
     this.name = 'RateLimitError';
     this.retryAfter = retryAfter;
   }

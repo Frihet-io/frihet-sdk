@@ -90,9 +90,11 @@ async function discardResponseBody(response: Response): Promise<void> {
 }
 
 interface ApiErrorBody {
-  error: string;
+  error?: string | { message?: string; code?: string };
   message?: string;
+  detail?: unknown;
   details?: unknown[];
+  meta?: { requestId?: string };
 }
 
 export class HttpClient {
@@ -269,8 +271,9 @@ export class HttpClient {
       if (response.status === 429) {
         const delayMs = retryDelayMs(response.headers.get('Retry-After'), retryCount);
         if (delayMs === null) {
+          const requestId = this.extractRequestId(response);
           await discardResponseBody(response);
-          throw new RateLimitError(parseRetryAfterSeconds(response.headers.get('Retry-After')));
+          throw new RateLimitError(parseRetryAfterSeconds(response.headers.get('Retry-After')), requestId);
         }
         await discardResponseBody(response);
         await waitBeforeRetry(delayMs, callerSignal, timeoutMs);
@@ -285,8 +288,9 @@ export class HttpClient {
 
     // Final rate limit error (after retries exhausted)
     if (response.status === 429) {
+      const requestId = this.extractRequestId(response);
       await discardResponseBody(response);
-      throw new RateLimitError(parseRetryAfterSeconds(response.headers.get('Retry-After')));
+      throw new RateLimitError(parseRetryAfterSeconds(response.headers.get('Retry-After')), requestId);
     }
 
     // Error responses
@@ -296,9 +300,21 @@ export class HttpClient {
       try {
         const json = await response.json();
         // API error responses may or may not be wrapped
-        errorBody = json.error ? json : (json.data ?? json);
+        if (json && typeof json === 'object') {
+          const obj = json as Record<string, unknown>;
+          if (obj.error) {
+            errorBody = obj as ApiErrorBody;
+          } else if (obj.data && typeof obj.data === 'object') {
+            const inner = obj.data as ApiErrorBody;
+            errorBody = inner.meta ? inner : { ...inner, meta: obj.meta as ApiErrorBody['meta'] };
+          } else {
+            errorBody = obj as ApiErrorBody;
+          }
+        } else {
+          errorBody = { error: `http_${response.status}`, message: response.statusText || undefined };
+        }
       } catch {
-        errorBody = { error: `http_${response.status}`, message: response.statusText };
+        errorBody = { error: `http_${response.status}`, message: response.statusText || undefined };
       }
       throw this.buildError(response.status, errorBody, requestId);
     }
@@ -344,9 +360,9 @@ export class HttpClient {
     if (Array.isArray(obj.data) && 'total' in obj) {
       return {
         data: obj.data as T[],
-        total: obj.total as number,
-        limit: obj.limit as number,
-        offset: obj.offset as number,
+        total: typeof obj.total === 'number' ? obj.total : obj.data.length,
+        limit: typeof obj.limit === 'number' ? obj.limit : obj.data.length,
+        offset: typeof obj.offset === 'number' ? obj.offset : 0,
         ...(typeof obj.hasMore === 'boolean' ? { hasMore: obj.hasMore } : {}),
         ...(obj.nextCursor ? { nextCursor: obj.nextCursor as string } : {}),
       };
@@ -359,23 +375,41 @@ export class HttpClient {
   }
 
   private buildError(status: number, body: ApiErrorBody, requestId?: string): APIError {
+    const detail = typeof body.detail === 'string' && body.detail.length > 0 ? body.detail : undefined;
+    const nested = body.error && typeof body.error === 'object'
+      ? (body.error as { message?: unknown; code?: unknown })
+      : undefined;
+    const nestedMessage = typeof nested?.message === 'string' && nested.message.length > 0
+      ? nested.message
+      : undefined;
+    const nestedCode = typeof nested?.code === 'string' && nested.code.length > 0
+      ? nested.code
+      : undefined;
+    const errorStr = typeof body.error === 'string' && body.error.length > 0 ? body.error : undefined;
+    const msg = (typeof body.message === 'string' && body.message.length > 0 ? body.message : undefined)
+      ?? detail
+      ?? errorStr
+      ?? nestedMessage;
+    const code = errorStr ?? nestedCode ?? `http_${status}`;
+    const resolvedRequestId = requestId ?? (typeof body.meta?.requestId === 'string' ? body.meta.requestId : undefined);
+
     switch (status) {
-      case 401: return new AuthenticationError(body.message);
-      case 404: return new NotFoundError(body.message);
+      case 401: return new AuthenticationError(msg, resolvedRequestId);
+      case 403: return new APIError(403, errorStr ?? nestedCode ?? 'forbidden', msg ?? 'Forbidden', resolvedRequestId);
+      case 404: return new NotFoundError(msg, resolvedRequestId);
       case 400:
-      case 422: return new ValidationError(body.message ?? body.error, body.details);
+      case 422: return new ValidationError(msg ?? 'Validation error', body.details, resolvedRequestId, status);
       case 409: {
-        const msg = body.message ?? body.error;
         // The team seat-cap rejection is a 409 with a "Team limit reached"
         // message — surface it as a dedicated typed error so callers can branch
         // on it (e.g. prompt an upgrade) without string-matching.
         if (typeof msg === 'string' && /team limit reached/i.test(msg)) {
-          return new TeamSeatLimitError(msg, requestId);
+          return new TeamSeatLimitError(msg, resolvedRequestId);
         }
-        return new ConflictError(msg, requestId);
+        return new ConflictError(msg, resolvedRequestId);
       }
-      case 429: return new RateLimitError();
-      default: return new APIError(status, body.error, body.message ?? body.error, requestId);
+      case 429: return new RateLimitError(undefined, resolvedRequestId);
+      default: return new APIError(status, code, msg ?? `HTTP ${status}`, resolvedRequestId);
     }
   }
 }
